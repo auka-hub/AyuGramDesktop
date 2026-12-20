@@ -2145,7 +2145,6 @@ ShareBox::SubmitCallback ShareBox::DefaultForwardCallback(
 			return;
 		}
 		auto &api = history->session().api();
-		auto &histories = history->owner().histories();
 		const auto donePhraseArgs = CreateForwardedMessagePhraseArgs(
 			result,
 			msgIds);
@@ -2187,6 +2186,21 @@ ShareBox::SubmitCallback ShareBox::DefaultForwardCallback(
 		}
 		// AyuGram-changed
 
+		struct ShareBatch {
+			not_null<History*> threadHistory;
+			not_null<PeerData*> peer;
+			MsgId topicRootId = 0;
+			mtpRequestId requestKey = 0;
+			Fn<Data::Histories::PreparedMessage(
+				not_null<History*>,
+				FullReplyTo)> buildMessage;
+		};
+		struct ShareQueue {
+			std::vector<ShareBatch> batches;
+			std::size_t index = 0;
+		};
+		const auto queue = std::make_shared<ShareQueue>();
+
 		for (const auto &thread : result) {
 			const auto peer = thread->peer();
 			const auto threadHistory = thread->owningHistory();
@@ -2217,54 +2231,6 @@ ShareBox::SubmitCallback ShareBox::DefaultForwardCallback(
 				? nullptr
 				: thread->maybeSublistPeer();
 			const auto fromPeer = history->peer;
-			const auto requestDone = [=](
-					const MTPUpdates &updates,
-					mtpRequestId requestKey) {
-				if (showRecentForwardsToSelf) {
-					ApiWrap::ProcessRecentSelfForwards(
-						&threadHistory->session(),
-						updates,
-						peer->id,
-						history->peer->id);
-				}
-				state->requests.remove(requestKey);
-				if (state->requests.empty()) {
-					if (show->valid()) {
-						show->hideLayer();
-						if (!state->failed) {
-							ShowForwardedMessageToast(
-								show,
-								&history->session(),
-								donePhraseArgs);
-						}
-					}
-				}
-			};
-			const auto requestFail = [=](
-					const MTP::Error &error,
-					mtpRequestId requestKey) {
-				state->failed = true;
-				const auto type = error.type();
-				if (type.startsWith(
-						u"ALLOW_PAYMENT_REQUIRED_"_q)) {
-					show->showToast(
-						u"Payment requirements changed. "
-						"Please, try again."_q);
-				} else if (type
-					== u"VOICE_MESSAGES_FORBIDDEN"_q) {
-					show->showToast(
-						tr::lng_restricted_send_voice_messages(
-							tr::now,
-							lt_user,
-							peer->name()));
-				}
-				state->requests.remove(requestKey);
-				if (state->requests.empty()) {
-					if (show->valid()) {
-						show->hideLayer();
-					}
-				}
-			};
 			for (const auto &range : ranges) {
 				const auto mtpMsgIds = ForwardRangeIds(
 					&history->session(),
@@ -2337,22 +2303,16 @@ ShareBox::SubmitCallback ShareBox::DefaultForwardCallback(
 				};
 				const auto requestKey = ++state->nextRequestKey;
 				state->requests.insert(requestKey);
-				histories.sendPreparedMessage(
-					threadHistory,
-					FullReplyTo{ .topicRootId = topicRootId },
-					uint64(0),
-					std::move(buildMessage),
-					[=](const MTPUpdates &updates,
-							const MTP::Response &) {
-						requestDone(updates, requestKey);
-					},
-					[=](const MTP::Error &error,
-							const MTP::Response &) {
-						requestFail(error, requestKey);
-					});
+				queue->batches.push_back(ShareBatch{
+					.threadHistory = threadHistory,
+					.peer = peer,
+					.topicRootId = topicRootId,
+					.requestKey = requestKey,
+					.buildMessage = std::move(buildMessage),
+				});
 			}
 		}
-		if (state->requests.empty()) {
+		if (queue->batches.empty()) {
 			if (show->valid()) {
 				show->hideLayer();
 				ShowForwardedMessageToast(
@@ -2360,7 +2320,91 @@ ShareBox::SubmitCallback ShareBox::DefaultForwardCallback(
 					&history->session(),
 					donePhraseArgs);
 			}
+			return;
 		}
+		const auto multiBatch = (queue->batches.size() > 1);
+		if (multiBatch && show->valid()) {
+			show->hideLayer();
+			show->showToast(u"Forwarding %1 messages in %2 batches..."_q
+				.arg(items.size())
+				.arg(queue->batches.size()));
+		}
+		constexpr auto kForwardBatchDelay = crl::time(1200);
+		const auto session = &history->session();
+		const auto sendNext = std::make_shared<Fn<void()>>();
+		*sendNext = [=] {
+			if (queue->index >= queue->batches.size()) {
+				*sendNext = nullptr;
+				return;
+			}
+			auto batch = std::move(queue->batches[queue->index++]);
+			const auto peer = batch.peer;
+			const auto threadHistory = batch.threadHistory;
+			const auto requestKey = batch.requestKey;
+			// Note: MTP::Instance automatically waits and retries on
+			// FLOOD_WAIT_<n> before invoking done/fail, so the next batch
+			// only starts after this batch succeeds plus kForwardBatchDelay.
+			session->data().histories().sendPreparedMessage(
+				threadHistory,
+				FullReplyTo{ .topicRootId = batch.topicRootId },
+				uint64(0),
+				std::move(batch.buildMessage),
+				[=](const MTPUpdates &updates, const MTP::Response &) {
+					if (showRecentForwardsToSelf) {
+						ApiWrap::ProcessRecentSelfForwards(
+							&threadHistory->session(),
+							updates,
+							peer->id,
+							history->peer->id);
+					}
+					state->requests.remove(requestKey);
+					if (queue->index < queue->batches.size()) {
+						base::call_delayed(
+							kForwardBatchDelay,
+							session,
+							[=] { (*sendNext)(); });
+					} else {
+						*sendNext = nullptr;
+						if (show->valid()) {
+							if (!multiBatch) {
+								show->hideLayer();
+							}
+							if (!state->failed) {
+								ShowForwardedMessageToast(
+									show,
+									session,
+									donePhraseArgs);
+							}
+						}
+					}
+				},
+				[=](const MTP::Error &error, const MTP::Response &) {
+					state->failed = true;
+					const auto type = error.type();
+					if (type.startsWith(
+							u"ALLOW_PAYMENT_REQUIRED_"_q)) {
+						show->showToast(
+							u"Payment requirements changed. "
+							"Please, try again."_q);
+					} else if (type
+						== u"VOICE_MESSAGES_FORBIDDEN"_q) {
+						show->showToast(
+							tr::lng_restricted_send_voice_messages(
+								tr::now,
+								lt_user,
+								peer->name()));
+					} else if (multiBatch && show->valid()) {
+						show->showToast(
+							u"Forward stopped: %1"_q.arg(type));
+					}
+					state->requests.clear();
+					*sendNext = nullptr;
+					if (!multiBatch && show->valid()) {
+						show->hideLayer();
+					}
+				});
+		};
+		(*sendNext)();
 	};
 }
 

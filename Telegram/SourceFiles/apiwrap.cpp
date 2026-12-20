@@ -4229,6 +4229,19 @@ FullMsgId ApiWrap::forwardMessages(
 		sendFlags |= SendFlag::f_reply_to;
 	}
 
+	struct ForwardBatch {
+		not_null<PeerData*> forwardFrom;
+		Fn<Data::Histories::PreparedMessage(
+			not_null<History*>,
+			FullReplyTo)> buildMessage;
+		std::shared_ptr<base::flat_map<uint64, FullMsgId>> localIds;
+	};
+	struct ForwardQueue {
+		std::vector<ForwardBatch> batches;
+		std::size_t index = 0;
+	};
+	const auto queue = std::make_shared<ForwardQueue>();
+
 	auto forwardFrom = collected.front().items.front()->history()->peer;
 	auto fromEphemeral = false;
 	auto ids = QVector<MTPint>();
@@ -4243,8 +4256,6 @@ FullMsgId ApiWrap::forwardMessages(
 		if (shared) {
 			++shared->requestsLeft;
 		}
-		const auto idsCopy = localIds;
-		const auto scheduled = action.options.scheduled;
 		const auto starsPaid = std::min(
 			action.options.starsApproved,
 			int(ids.size() * peer->starsPerMessageChecked()));
@@ -4298,57 +4309,19 @@ FullMsgId ApiWrap::forwardMessages(
 				MTP_long(starsPaid),
 				Api::SuggestToMTP(action.options.suggest));
 		};
-		histories.sendPreparedMessage(
-			history,
-			(action.options.suggest
-				? action.replyTo
-				: FullReplyTo{ .topicRootId = topicRootId }),
-			uint64(0),
-			std::move(buildMessage),
-			[=](const MTPUpdates &result, const MTP::Response &) {
-				if (!scheduled) {
-					_session->api().updates().checkForSentToScheduled(
-						result);
-				}
-				if (sentCallback) {
-					sentCallback(SentMessageIds(result, peer->id));
-				}
-				if (shared && !--shared->requestsLeft) {
-					shared->callback();
-				}
-
-				if (peer->isSelf() && _session->premium()) {
-					ProcessRecentSelfForwards(
-						_session,
-						result,
-						peer->id,
-						forwardFrom->id);
-				}
-			},
-			[=](const MTP::Error &error, const MTP::Response &) {
-				if (sentCallback) {
-					sentCallback({});
-				}
-				if (idsCopy) {
-					for (const auto &[randomId, itemId] : *idsCopy) {
-						_session->api().sendMessageFail(
-							error,
-							peer,
-							randomId,
-							itemId);
-					}
-				} else {
-					_session->api().sendMessageFail(error, peer);
-				}
-			});
+		queue->batches.push_back(ForwardBatch{
+			.forwardFrom = forwardFrom,
+			.buildMessage = std::move(buildMessage),
+			.localIds = localIds,
+		});
 
 		ids.resize(0);
 		randomIds.resize(0);
 		localIds = nullptr;
 	};
 
-	ids.reserve(count);
-	randomIds.reserve(count);
+	ids.reserve(std::min(count, int(MaxForwardBatchSize)));
+	randomIds.reserve(std::min(count, int(MaxForwardBatchSize)));
 	for (const auto &range : collected) {
 		fromEphemeral = range.fromEphemeral;
 		for (const auto &item : range.items) {
@@ -4381,7 +4354,7 @@ FullMsgId ApiWrap::forwardMessages(
 				localId = newId;
 			}
 			const auto newFrom = item->history()->peer;
-			if (forwardFrom != newFrom) {
+			if (forwardFrom != newFrom || ids.size() >= MaxForwardBatchSize) {
 				sendAccumulated();
 				forwardFrom = newFrom;
 			}
@@ -4392,6 +4365,79 @@ FullMsgId ApiWrap::forwardMessages(
 		}
 		sendAccumulated();
 	}
+
+	if (!queue->batches.empty()) {
+		constexpr auto kForwardBatchDelay = crl::time(1200);
+		const auto session = _session;
+		const auto scheduled = action.options.scheduled;
+		const auto replyTo = action.options.suggest
+			? action.replyTo
+			: FullReplyTo{ .topicRootId = topicRootId };
+		const auto sendNext = std::make_shared<Fn<void()>>();
+		*sendNext = [=] {
+			if (queue->index >= queue->batches.size()) {
+				*sendNext = nullptr;
+				return;
+			}
+			auto batch = std::move(queue->batches[queue->index++]);
+			const auto batchFrom = batch.forwardFrom;
+			const auto idsCopy = batch.localIds;
+			// Note: MTP::Instance automatically waits and retries on
+			// FLOOD_WAIT_<n> before invoking done/fail, so the next batch
+			// only starts after this batch succeeds plus kForwardBatchDelay.
+			session->data().histories().sendPreparedMessage(
+				history,
+				replyTo,
+				uint64(0),
+				std::move(batch.buildMessage),
+				[=](const MTPUpdates &result, const MTP::Response &) {
+					if (!scheduled) {
+						session->api().updates().checkForSentToScheduled(
+							result);
+					}
+					if (sentCallback) {
+						sentCallback(SentMessageIds(result, peer->id));
+					}
+					if (peer->isSelf() && session->premium()) {
+						ProcessRecentSelfForwards(
+							session,
+							result,
+							peer->id,
+							batchFrom->id);
+					}
+					if (shared && !--shared->requestsLeft) {
+						shared->callback();
+					}
+					if (queue->index < queue->batches.size()) {
+						base::call_delayed(
+							kForwardBatchDelay,
+							session,
+							[=] { (*sendNext)(); });
+					} else {
+						*sendNext = nullptr;
+					}
+				},
+				[=](const MTP::Error &error, const MTP::Response &) {
+					if (sentCallback) {
+						sentCallback({});
+					}
+					if (idsCopy) {
+						for (const auto &[randomId, itemId] : *idsCopy) {
+							session->api().sendMessageFail(
+								error,
+								peer,
+								randomId,
+								itemId);
+						}
+					} else {
+						session->api().sendMessageFail(error, peer);
+					}
+					*sendNext = nullptr;
+				});
+		};
+		(*sendNext)();
+	}
+
 	_session->data().sendHistoryChangeNotifications();
 	return localId;
 }

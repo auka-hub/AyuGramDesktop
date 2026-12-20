@@ -693,9 +693,36 @@ std::vector<ForwardRange> CollectForwardRanges(
 				item)) {
 			continue;
 		}
-		if (result.empty()
-			|| result.back().fromEphemeral != fromEphemeral) {
-			result.push_back({ .fromEphemeral = fromEphemeral });
+		const auto needsNewRange = result.empty()
+			|| result.back().fromEphemeral != fromEphemeral
+			|| result.back().items.front()->history()->peer
+				!= item->history()->peer
+			|| int(result.back().items.size()) >= MaxForwardBatchSize;
+		if (needsNewRange) {
+			auto carryOver = std::vector<not_null<HistoryItem*>>();
+			if (!result.empty()
+				&& int(result.back().items.size()) >= MaxForwardBatchSize
+				&& result.back().fromEphemeral == fromEphemeral
+				&& result.back().items.front()->history()->peer
+					== item->history()->peer) {
+				if (const auto groupId = item->groupId()) {
+					auto &prev = result.back().items;
+					auto splitAt = prev.size();
+					while (splitAt > 0
+						&& prev[splitAt - 1]->groupId() == groupId) {
+						--splitAt;
+					}
+					if (splitAt > 0 && splitAt < prev.size()) {
+						carryOver.assign(
+							prev.begin() + splitAt,
+							prev.end());
+						prev.erase(prev.begin() + splitAt, prev.end());
+					}
+				}
+			}
+			auto next = ForwardRange{ .fromEphemeral = fromEphemeral };
+			next.items = std::move(carryOver);
+			result.push_back(std::move(next));
 		}
 		result.back().items.push_back(item);
 	}

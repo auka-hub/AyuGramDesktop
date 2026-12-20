@@ -861,6 +861,15 @@ void Histories::deleteMessages(
 		not_null<History*> history,
 		const QVector<MTPint> &ids,
 		bool revoke) {
+	if (ids.size() > MaxDeleteBatchSize) {
+		for (auto offset = 0; offset < ids.size(); offset += MaxDeleteBatchSize) {
+			const auto count = std::min(
+				int(MaxDeleteBatchSize),
+				int(ids.size() - offset));
+			deleteMessages(history, ids.mid(offset, count), revoke);
+		}
+		return;
+	}
 	sendRequest(history, RequestType::Delete, [=](Fn<void()> finish) {
 		const auto done = [=](const MTPmessages_AffectedMessages &result) {
 			session().api().applyAffectedMessages(history->peer, result);
